@@ -6,6 +6,7 @@ from django.utils import timezone
 from rest_framework.test import APIClient
 
 from .models import Post, Publication
+from .publishers import MockPublishError
 
 
 class ApprovalWorkflowTests(TestCase):
@@ -37,9 +38,7 @@ class ApprovalWorkflowTests(TestCase):
         with patch("posts.views.check_claims", return_value=[]):
             self.assertEqual(self.action(post, "submit").status_code, 200)
         self.assertEqual(self.action(post, "approve").status_code, 200)
-        self.assertEqual(self.action(post, "publish", platforms=["facebook"], scheduled_for=(
-            timezone.now() + timedelta(hours=1)
-        ).isoformat()).status_code, 202)
+        self.assertEqual(self.action(post, "publish", platforms=["facebook"]).status_code, 200)
 
         result = self.client.patch(f"/api/posts/{post['id']}/", {
             "revision": post["revision"], "caption": "Meet us for coffee."
@@ -48,7 +47,7 @@ class ApprovalWorkflowTests(TestCase):
         edited = result.json()
         self.assertEqual(edited["status"], Post.Status.DRAFT)
         self.assertIsNone(edited["approved_revision"])
-        self.assertEqual(edited["publications"][0]["state"], Publication.State.CANCELED)
+        self.assertEqual(edited["publications"][0]["state"], Publication.State.PUBLISHED)
         self.assertEqual(edited["approvals"][-1]["action"], "invalidated")
         self.assertEqual(self.action(edited, "publish", platforms=["facebook"]).status_code, 409)
 
@@ -72,9 +71,32 @@ class ApprovalWorkflowTests(TestCase):
         self.assertEqual([entry["action"] for entry in approved.json()["approvals"]], ["approved"])
         for platform in ("instagram", "facebook"):
             response = self.action(post, "publish", platforms=[platform])
-            self.assertEqual(response.status_code, 202)
+            self.assertEqual(response.status_code, 200)
+            self.assertEqual(response.json()["status"], Post.Status.PUBLISHED)
+            publication = Publication.objects.get(post_id=post["id"], platform=platform)
+            self.assertEqual(publication.state, Publication.State.PUBLISHED)
+            self.assertIsNotNone(publication.published_at)
+        self.assertEqual(self.action(post, "publish", platforms=["facebook"]).status_code, 409)
         publications = Publication.objects.filter(post_id=post["id"])
         self.assertEqual(publications.filter(media__isnull=True).count(), 2)
+
+    def test_future_publish_is_rejected_without_publishing_now(self):
+        post = self.draft()
+        self.assertEqual(self.action(post, "approve").status_code, 200)
+        scheduled_for = (timezone.now() + timedelta(hours=1)).isoformat()
+        response = self.action(post, "publish", platforms=["facebook"], scheduled_for=scheduled_for)
+        self.assertEqual(response.status_code, 400)
+        self.assertFalse(Publication.objects.filter(post_id=post["id"]).exists())
+
+    def test_immediate_publish_failure_is_recorded(self):
+        post = self.draft()
+        self.assertEqual(self.action(post, "approve").status_code, 200)
+        with patch("posts.publishers.MockPublisher.publish", side_effect=MockPublishError("Mock failure.")):
+            response = self.action(post, "publish", platforms=["facebook"])
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()["status"], Post.Status.FAILED)
+        publication = Publication.objects.get(post_id=post["id"])
+        self.assertEqual(publication.logs.get().detail, "Mock failure.")
 
     def test_regeneration_saves_all_generated_fields_and_clears_approval(self):
         post = self.draft()

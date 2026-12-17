@@ -26,7 +26,11 @@ class PublishInput(RevisionInput):
         child=serializers.ChoiceField(choices=Publication.Platform), min_length=1, max_length=2
     )
     scheduled_for = serializers.DateTimeField(required=False, allow_null=True)
-    simulation = serializers.ChoiceField(choices=Publication.Simulation, default=Publication.Simulation.NONE)
+
+    def validate_scheduled_for(self, value):
+        if value is not None:
+            raise serializers.ValidationError("Mock posts can only be published immediately.")
+        return value
 
     def validate_platforms(self, value):
         return list(dict.fromkeys(value))

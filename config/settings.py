@@ -98,4 +98,3 @@ GROQ_API_KEY = (
     LOCAL_ENV.get("GROQ_API_KEY") or os.environ.get("GROQ_API_KEY", "")
 ).strip()
 GROQ_MODEL = os.environ.get("GROQ_MODEL", "openai/gpt-oss-20b")
-PUBLISH_WORKER_TOKEN = os.environ.get("PUBLISH_WORKER_TOKEN") or LOCAL_ENV.get("PUBLISH_WORKER_TOKEN", "")

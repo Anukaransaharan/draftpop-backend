@@ -1,10 +1,10 @@
 from django.utils import timezone
-from rest_framework.exceptions import APIException, ValidationError
+from rest_framework.exceptions import APIException
 
 from .models import Approval, Post, Publication, PublishingLog
+from .publishers import MockPublishError, publishers
 
 
-ACTIVE = (Publication.State.QUEUED, Publication.State.RUNNING, Publication.State.RETRYING)
 REVIEWABLE = (Post.Status.DRAFT, Post.Status.REJECTED)
 
 
@@ -34,23 +34,11 @@ def log(publication, event, detail=""):
     )
 
 
-def cancel_publications(post, detail):
-    active = post.publications.filter(revision=post.revision, state__in=ACTIVE)
-    if active.filter(state=Publication.State.RUNNING).exists():
-        raise Conflict("A mock publish is in progress. Try again when it finishes.")
-
-    for publication in active:
-        publication.state = Publication.State.CANCELED
-        publication.save(update_fields=["state"])
-        log(publication, "canceled", detail)
-
-
 def update_draft(post, values):
     changes = {field: value for field, value in values.items() if getattr(post, field) != value}
     if not changes:
         return
 
-    cancel_publications(post, "The post was edited before publishing.")
     if post.status != Post.Status.DRAFT:
         record_review(post, "invalidated", "Editing requires a new approval.")
     for field, value in changes.items():
@@ -81,12 +69,9 @@ def decide(post, action, note):
 
 def sync_publication_status(post):
     outcomes = list(post.publications.filter(revision=post.revision).values_list("platform", "state"))
-    states = {state for _, state in outcomes}
     published = {platform for platform, state in outcomes if state == Publication.State.PUBLISHED}
     failed = {platform for platform, state in outcomes if state == Publication.State.FAILED}
-    if states.intersection(ACTIVE):
-        post.status = Post.Status.SCHEDULED
-    elif failed - published:
+    if failed - published:
         post.status = Post.Status.FAILED
     elif published:
         post.status = Post.Status.PUBLISHED
@@ -95,26 +80,39 @@ def sync_publication_status(post):
     post.save(update_fields=["status", "updated_at"])
 
 
-def queue_publications(post, platforms, scheduled_for, simulation):
+def publish_publications(post, platforms):
     if post.approved_revision != post.revision or post.status not in (
-        Post.Status.APPROVED, Post.Status.SCHEDULED, Post.Status.PUBLISHED, Post.Status.FAILED,
+        Post.Status.APPROVED, Post.Status.PUBLISHED, Post.Status.FAILED,
     ):
         raise Conflict("Approve the current revision before mock publishing.")
 
-    now = timezone.now()
-    if scheduled_for and scheduled_for <= now:
-        raise ValidationError({"scheduled_for": "Pick a time in the future."})
     if post.publications.filter(
         revision=post.revision, platform__in=platforms,
-        state__in=(*ACTIVE, Publication.State.PUBLISHED),
+        state=Publication.State.PUBLISHED,
     ).exists():
-        raise Conflict("A selected platform already has a queued or completed publish for this revision.")
+        raise Conflict("This revision was already published to one of the selected platforms.")
 
     for platform in platforms:
-        publication = Publication.objects.create(
-            post=post, revision=post.revision, platform=platform, simulation=simulation,
-            scheduled_for=scheduled_for, available_at=scheduled_for or now,
+        publication = Publication(
+            post=post, revision=post.revision, platform=platform,
+            state=Publication.State.RUNNING, available_at=timezone.now(),
             snapshot=snapshot(post), media_id=post.media_id,
         )
-        log(publication, "queued", "Mock publishing requested.")
+        complete_publication(publication)
     sync_publication_status(post)
+
+
+def complete_publication(publication):
+    publication.attempts += 1
+    try:
+        publication.provider_id = publishers[publication.platform].publish(publication)
+    except MockPublishError as error:
+        publication.state = Publication.State.FAILED
+        detail = str(error)
+    else:
+        publication.state = Publication.State.PUBLISHED
+        publication.published_at = timezone.now()
+        detail = "Mock publishing completed."
+
+    publication.save()
+    log(publication, publication.state, detail)

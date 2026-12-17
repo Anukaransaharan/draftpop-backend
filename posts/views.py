@@ -129,20 +129,7 @@ class PublishView(WorkspaceView):
         data = read_input(PublishInput, request)
         post = get_post(request, pk, lock=True)
         workflow.require_revision(post, data["revision"])
-        workflow.queue_publications(post, data["platforms"], data.get("scheduled_for"), data["simulation"])
-        return Response(PostOutput(post).data, status=202)
-
-
-class CancelPublishView(WorkspaceView):
-    @transaction.atomic
-    def post(self, request, pk):
-        data = read_input(RevisionInput, request)
-        post = get_post(request, pk, lock=True)
-        workflow.require_revision(post, data["revision"])
-        if post.status != Post.Status.SCHEDULED:
-            raise workflow.Conflict("There is no scheduled publication for this revision.")
-        workflow.cancel_publications(post, "Canceled in the dashboard.")
-        workflow.sync_publication_status(post)
+        workflow.publish_publications(post, data["platforms"])
         return Response(PostOutput(post).data)
 
 
